@@ -1,0 +1,124 @@
+# Builds the single-file live LocalScript (roblox/generated -> output/VolleyBotLive.client.luau)
+# from the brain you upload to brain/latest.pt, and tests it first.
+# Runs by itself when you upload a new brain, or by hand: Actions tab > "Build live LocalScript" > Run workflow.
+name: Build live LocalScript
+
+on:
+  workflow_dispatch:
+    inputs:
+      checkpoint:
+        description: "Brain file in the repo (.pt)"
+        default: "brain/latest.pt"
+      courts:
+        description: "COURTS = matches at the same time (1-4)"
+        default: "1"
+      temperature:
+        description: "TEMPERATURE (1 = as trained, 0 = always the best move)"
+        default: "1.0"
+  push:
+    paths:
+      - "brain/**"
+      - "roblox/src/live/**"
+      - "export_live.py"
+      - ".github/workflows/build-live-script.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find the brain
+        id: brain
+        env:
+          CK_IN: ${{ github.event.inputs.checkpoint }}
+        run: |
+          CK="${CK_IN:-brain/latest.pt}"
+          if [ ! -f "$CK" ]; then CK=$(git ls-files '*.pt' | head -n 1); fi
+          if [ -z "$CK" ] || [ ! -f "$CK" ]; then
+            echo "::warning::No brain yet. Upload your latest.pt into the brain folder and this runs again."
+            echo "path=" >> "$GITHUB_OUTPUT"
+          else
+            echo "Using brain: $CK"
+            echo "path=$CK" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-python@v5
+        if: steps.brain.outputs.path != ''
+        with:
+          python-version: "3.12"
+
+      - name: Install numpy + torch (CPU)
+        if: steps.brain.outputs.path != ''
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install numpy
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Install luau (to test the script)
+        if: steps.brain.outputs.path != ''
+        run: |
+          curl -sSL -o luau.zip https://github.com/luau-lang/luau/releases/latest/download/luau-ubuntu.zip
+          mkdir -p "$HOME/luau"
+          unzip -o -q luau.zip -d "$HOME/luau"
+          chmod +x "$HOME/luau/"*
+          echo "$HOME/luau" >> "$GITHUB_PATH"
+
+      - name: Test 1 - Luau simulator == training simulator
+        if: steps.brain.outputs.path != ''
+        run: python tests/parity_live.py 16 600 25
+
+      - name: Build the LocalScript
+        if: steps.brain.outputs.path != ''
+        env:
+          CK: ${{ steps.brain.outputs.path }}
+          COURTS: ${{ github.event.inputs.courts }}
+          TEMP: ${{ github.event.inputs.temperature }}
+        run: |
+          python export_live.py "$CK" --out output/VolleyBotLive.client.luau | tee export.txt
+          COURTS="${COURTS:-1}"; TEMP="${TEMP:-1.0}"
+          if ! [[ "$COURTS" =~ ^[1-9]$ ]]; then echo "::error::courts must be 1-9"; exit 1; fi
+          if ! [[ "$TEMP" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then echo "::error::temperature must be a number like 1.0"; exit 1; fi
+          sed -i "s/^local COURTS = 1 /local COURTS = $COURTS /; s/^local TEMPERATURE = 1.0 /local TEMPERATURE = $TEMP /" output/VolleyBotLive.client.luau
+          grep -E "^local (COURTS|TEMPERATURE) =" output/VolleyBotLive.client.luau
+          SIZE=$(wc -c < output/VolleyBotLive.client.luau)
+          echo "final size: $SIZE characters" | tee -a export.txt
+
+      - name: Test 2 - brain parity, headless matches, Studio code on a fake Roblox API
+        if: steps.brain.outputs.path != ''
+        env:
+          CK: ${{ steps.brain.outputs.path }}
+        run: python tests/live_script_test.py "$CK" | tee test.txt
+
+      - name: Summary
+        if: steps.brain.outputs.path != ''
+        run: |
+          {
+            echo "## VolleyBot live LocalScript built"
+            echo '```'; cat export.txt; echo; cat test.txt; echo '```'
+            echo "Open **output/VolleyBotLive.client.luau** in the repo, press the *Copy raw file* button,"
+            echo "paste it into StarterPlayer > StarterPlayerScripts > LocalScript in Studio, press Play."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save the script in the repo (output/)
+        if: steps.brain.outputs.path != ''
+        env:
+          CK: ${{ steps.brain.outputs.path }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898699+github-actions[bot]@users.noreply.github.com"
+          git add output/VolleyBotLive.client.luau
+          if git diff --cached --quiet; then echo "script unchanged"; exit 0; fi
+          git commit -m "Build VolleyBotLive LocalScript from $CK"
+          git pull --rebase
+          git push
+
+      - uses: actions/upload-artifact@v4
+        if: steps.brain.outputs.path != ''
+        with:
+          name: VolleyBotLive-script
+          path: output/VolleyBotLive.client.luau
