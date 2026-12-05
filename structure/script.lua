@@ -1,12 +1,3 @@
--- VolleyBot bridge for an offline/custom Roblox test place.
--- Source model contract: volley_rl_github/roblox/src/ObsBuilder.luau,
--- ActionDecoder.luau and generated/BotModel.luau.
---
--- The live-state adapter uses the accessors described in the supplied Studio
--- inspection. Some training-state fields are inferred/tracked because the
--- game does not replicate the simulator's private state verbatim.
-
---!strict
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
