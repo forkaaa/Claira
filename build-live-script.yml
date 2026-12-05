@@ -83,6 +83,7 @@ assert(type(BallView) == "table", "BallView must return a table")
 
 local Act = Net.get("Act")
 assert(Act and type(Act.FireServer) == "function", "Net.get('Act') did not return a RemoteEvent-like object")
+local ActFast = Net.get("ActFast")
 
 -- ---------------------------------------------------------------------------
 -- Network decoder/inference (matches export_live.py encoding).
@@ -199,34 +200,135 @@ end
 assert(#ACTIONS == 126, "Action table must contain 126 entries")
 
 -- ---------------------------------------------------------------------------
--- Live adapter: make this function return the complete logical state expected
--- by the source ObsBuilder.build(). Indices are 1-based: local team players
--- first, then opponents; local playerIndex points to the controlled player.
---
--- Required state fields: t, phase, server, servedBy, ballSide, clock,
--- lastToucher, runPlayer, runN, lockHolder, bonusR, serveT, combo={home,away},
--- possN, players={...}, where each player has pos/vel Vector3, state 0..5,
--- grounded, facing Vector2, slapCd/slapWin/setWin/diveCd (absolute time),
--- usedDouble, usedFloat, lastSlap, lastHit, digArmed, serveArc.
--- If the live game does not expose these fields, exact policy-compatible 110
--- feature observations cannot be reconstructed from only ball/player position.
+-- Live adapter. It maps replicated character attributes and BallView/MatchState
+-- accessors into the repository's ObsBuilder schema. A few values are estimates
+-- because the live client does not publicly expose every simulator field.
+local function optionalCall(module, name: string, ...): any
+	local fn = module and module[name]
+	if type(fn) ~= "function" then return nil end
+	local ok, value = pcall(fn, ...)
+	if ok then return value end
+	return nil
+end
+
+local STATE_INDEX = {Default = 0, Diving = 1, FallOver = 2, Floating = 3, Skimming = 4, Blasted = 5}
+local function sideForTeam(team: any): number
+	local teams = Config.Teams
+	local info = type(team) == "string" and type(teams) == "table" and teams[team]
+	if info and type(info.Side) == "number" then return info.Side end
+	return 0
+end
+
 local function readSnapshot(): (any?, string?)
-	-- Implement using the offline test game's documented API. Expected return:
-	-- return {t=..., phase=..., ..., ball={p=Vector3, v=Vector3},
-	--   players={...}, playerIndex=1, side=-1}
-	-- BallView accessors known from the request can supply ball.p and ball.v:
-	local ok, bp, bv, mode = pcall(function()
-		return BallView.simPos(), BallView.velocity(), BallView.mode()
-	end)
+	local ok, bp, bv, mode = pcall(function() return BallView.simPos(), BallView.velocity(), BallView.mode() end)
 	if not ok then return nil, "BallView.simPos/velocity/mode failed" end
 	if typeof(bp) ~= "Vector3" or typeof(bv) ~= "Vector3" then return nil, "BallView returned no Vector3 position/velocity" end
-	if mode ~= "free" then return nil, "Ball is not free" end
-	local character = LOCAL_PLAYER.Character
-	local hrp = character and character:FindFirstChild("HumanoidRootPart")
-	if not hrp or not hrp:IsA("BasePart") then return nil, "Waiting for HumanoidRootPart" end
-	-- Deliberately don't invent teammate, opponent, cooldown, possession or phase
-	-- features. Replace this return with your game's complete snapshot adapter.
-	return nil, "Implement readSnapshot() from the test game's documented player/match state API"
+	local matchState = optionalCall(Net, "state")
+	if not matchState then return nil, "Net.state() did not return MatchState" end
+	local now = optionalCall(Net, "now") or workspace:GetServerTimeNow()
+	local ownTeam = LOCAL_PLAYER:GetAttribute("Team")
+	local ownSide = sideForTeam(ownTeam)
+	if ownSide == 0 then return nil, "LocalPlayer has no recognized Team attribute" end
+
+	local roster = {}
+	for _, player in Players:GetPlayers() do
+		local character = player.Character
+		local team = character and character:GetAttribute("Team") or player:GetAttribute("Team")
+		local side = sideForTeam(team)
+		local root = character and character:FindFirstChild("HumanoidRootPart")
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		if side ~= 0 and root and root:IsA("BasePart") and humanoid then
+			table.insert(roster, {player = player, character = character, root = root, humanoid = humanoid, side = side})
+		end
+	end
+	if #roster ~= 4 then return nil, ("Expected four active 2v2 characters, found %d"):format(#roster) end
+	table.sort(roster, function(a, b)
+		if a.side ~= b.side then return a.side < b.side end
+		return a.player.UserId < b.player.UserId
+	end)
+	local playersState, playerIndex = {}, nil
+	for index, entry in roster do
+		if entry.player == LOCAL_PLAYER then playerIndex = index end
+		local character, root, humanoid = entry.character, entry.root, entry.humanoid
+		local stateName = character:GetAttribute("State") or "Default"
+		local stateIndex = STATE_INDEX[stateName] or 0
+		if entry.player == LOCAL_PLAYER and humanoid.FloorMaterial ~= Enum.Material.Air then
+			localUsedDouble, localUsedFloat, localDigArmed = false, false, false
+		end
+		local stateT = character:GetAttribute("StateT")
+		local look = root.CFrame.LookVector
+		local facing = Vector2.new(look.X, look.Z)
+		if facing.Magnitude < 1e-4 then facing = Vector2.new(-entry.side, 0) else facing = facing.Unit end
+		local isSelf = entry.player == LOCAL_PLAYER
+		local windup = (stateName == "SlappingForward" or stateName == "SlappingBack") and type(stateT) == "number"
+		local windowEnd = if windup then stateT + 0.3 else 0
+		playersState[index] = {
+			player = entry.player, character = character, side = entry.side,
+			pos = root.Position, vel = root.AssemblyLinearVelocity, state = stateIndex,
+			grounded = humanoid.FloorMaterial ~= Enum.Material.Air, facing = facing,
+			slapCd = if isSelf then (lastSlapByPlayer[entry.player] or 0) + 0.32 else 0,
+			slapWin = if stateName == "SlappingForward" then windowEnd else 0,
+			setWin = if stateName == "SlappingBack" then windowEnd else 0,
+			diveCd = if isSelf then localDiveUntil else 0,
+			usedDouble = if isSelf then localUsedDouble else character:GetAttribute("DJumpAt") ~= nil,
+			usedFloat = if isSelf then localUsedFloat else false,
+			lastSlap = lastSlapByPlayer[entry.player] or 0,
+			lastHit = lastHitByPlayer[entry.player] or 0,
+			digArmed = if isSelf then localDigArmed else false,
+			serveArc = character:GetAttribute("ServeArc") or 1,
+		}
+	end
+	if not playerIndex then return nil, "LocalPlayer is absent from the active team roster" end
+
+	local function playerIndexFor(character: any): number
+		if not character then return 0 end
+		for i, entry in roster do if entry.character == character then return i end end
+		return 0
+	end
+	local lastBy = optionalCall(BallView, "lastBy")
+	local lastToucher = playerIndexFor(lastBy)
+	local servingTeam = matchState:GetAttribute("ServingTeam")
+	local servedByName = optionalCall(BallView, "servedBy") or servingTeam
+	local servedBy = sideForTeam(servedByName)
+	local modeNow = mode
+	if modeNow == "hover" and previousBallMode ~= "hover" then serveStartedAt = now end
+	previousBallMode = modeNow
+	local hoverModel = optionalCall(BallView, "hoverModel")
+	local server = playerIndexFor(hoverModel)
+	if server == 0 then server = playerIndex end -- server only affects the masked serving features
+	local runCharacter = optionalCall(BallView, "run")
+	local runPlayer = playerIndexFor(runCharacter)
+	local runN = optionalCall(BallView, "runN") or matchState:GetAttribute("RallyHits") or 0
+	local lockCharacter = optionalCall(BallView, "slapLock")
+	local lockHolder = playerIndexFor(lockCharacter)
+	local comboValue = optionalCall(BallView, "combo")
+	local homeCombo = if type(comboValue) == "table" then (comboValue.Home or comboValue["Home"] or 0) else 0
+	local awayCombo = if type(comboValue) == "table" then (comboValue.Away or comboValue["Away"] or 0) else 0
+	local clock = optionalCall(Net, "shotClock", matchState) or 0
+	local bonusR = optionalCall(Net, "spotRadius", matchState) or matchState:GetAttribute("SpotRadius") or 0
+	local rallyHits = matchState:GetAttribute("RallyHits") or 0
+	local ballSide = if bp.X < 0 then -1 elseif bp.X > 0 then 1 else sideForTeam(optionalCall(BallView, "team"))
+	if ballSide == 0 then ballSide = ownSide end
+	local serving = modeNow == "hover"
+	local snapshot = {
+		t = now, phase = if serving then "serving" else "inplay", server = server,
+		servedBy = servedBy, ballSide = ballSide, clock = clock,
+		lastToucher = lastToucher, runPlayer = runPlayer, runN = runN,
+		lockHolder = lockHolder, bonusR = bonusR,
+		serveT = if serving then math.max(0, now - serveStartedAt) else 0,
+		combo = {homeCombo, awayCombo}, possN = rallyHits,
+		ball = {p = bp, v = bv}, players = playersState,
+		playerIndex = playerIndex, side = ownSide,
+	}
+	if lastSeenSeq ~= nil and BallView.seq() ~= lastSeenSeq and lastToucher > 0 then
+		lastHitByPlayer[roster[lastToucher].player] = now
+		local moveName = optionalCall(BallView, "move")
+		if type(moveName) == "string" and string.find(string.lower(moveName), "slap") then
+			lastSlapByPlayer[roster[lastToucher].player] = now
+		end
+	end
+	lastSeenSeq = BallView.seq()
+	return snapshot, nil
 end
 
 local function clamp(x: number, low: number, high: number): number
@@ -296,8 +398,8 @@ local function buildObservation(s): {number}
 end
 
 -- ---------------------------------------------------------------------------
--- Input and action application. Game-specific dive/set methods are not defined
--- by the supplied repository; wire them in the ADAPTER section below.
+-- Input and action application. Controls.dive() is preferred so the game runs
+-- its local Moves state transition and edge-dive bookkeeping.
 local function moveVector(moveIndex: number, side: number): Vector3
 	local mv = MOVES[moveIndex + 1]
 	return Vector3.new(mv.X * -side, 0, mv.Y * -side)
@@ -308,22 +410,36 @@ local function aimVector(aimIndex: number, side: number): Vector3
 end
 
 local Adapter = {}
-function Adapter.dive(_humanoid: Humanoid, _aim: Vector3, _root: BasePart)
-	-- Replace with this game build's authorized native dive method.
-	return false
+local cachedControls = nil
+local function getControls(): any
+	if cachedControls then return cachedControls end
+	local playerScripts = LOCAL_PLAYER:FindFirstChild("PlayerScripts")
+	local clientFolder = playerScripts and playerScripts:FindFirstChild("Client")
+	local module = clientFolder and clientFolder:FindFirstChild("Controls", true)
+	if not (module and module:IsA("ModuleScript")) then return nil end
+	local ok, controls = pcall(require, module)
+	if ok then cachedControls = controls end
+	return cachedControls
 end
-function Adapter.set(_humanoid: Humanoid, _aim: Vector3, _root: BasePart)
-	-- Replace with this game build's authorized native set method.
+function Adapter.dive(_humanoid: Humanoid, _aim: Vector3, _root: BasePart): boolean
+	local controls = getControls()
+	if type(controls) == "table" and type(controls.dive) == "function" then
+		local ok, result = pcall(controls.dive)
+		if ok then return true end
+		warn("[VolleyBotBridge] Controls.dive failed: " .. tostring(result))
+	end
 	return false
 end
 function Adapter.airborne(_humanoid: Humanoid): boolean
 	return _humanoid.FloorMaterial == Enum.Material.Air
 end
-function Adapter.aimOptions(_button: number, _root: BasePart)
-	-- Tune to the exact game Aim.velocity options contract. The supplied Aim
-	-- source reference takes (kind, position, aim, options) and expects side,
-	-- power, airborne, arc, soft and boost within options.
-	return {side = -1, power = 1, airborne = false, arc = 0, soft = false, boost = 1}
+function Adapter.aimOptions(_button: number, _root: BasePart, side: number, airborne: boolean)
+	local character = LOCAL_PLAYER.Character
+	local stateName = character and character:GetAttribute("State") or "Default"
+	-- The game's power is charge (zero.Y); the policy has no charge action, so
+	-- send neutral power instead of treating it as a full charge.
+	return {side = side, power = 0, airborne = airborne, arc = 1,
+		soft = stateName == "Floating", powered = LOCAL_PLAYER:GetAttribute("Powered") == true, boost = 1}
 end
 
 local function executeAction(actionIndex: number, snapshot)
@@ -337,30 +453,40 @@ local function executeAction(actionIndex: number, snapshot)
 	humanoid:Move(moveVector(moveIndex, side), false)
 	local aimDir = aimVector(aimIndex, side)
 	if button == 1 then
+		if humanoid.FloorMaterial == Enum.Material.Air then localUsedDouble = true end
 		humanoid.Jump = true
 	elseif button == 4 then
-		Adapter.dive(humanoid, aimDir, root)
+		if Adapter.dive(humanoid, aimDir, root) then
+			localDiveUntil = snapshot.t + ((Config.Player and Config.Player.DiveCooldown) or 1)
+			localDigArmed = true
+		end
 	elseif button == 5 then
-		-- The source policy's FLOAT input maps to game-specific soft-stop behavior.
-		-- No universal Humanoid method is assumed here.
+		local controls = getControls()
+		local floatFn = controls and (controls.softStop or controls.float)
+		if type(floatFn) == "function" then
+			local ok = pcall(floatFn)
+			if ok then localUsedFloat = true end
+		end
 	elseif button == 2 or button == 3 then
 		local kind = if button == 2 then "slap" else "set"
-		local opts = Adapter.aimOptions(button, root)
-		opts.side = side
-		opts.airborne = Adapter.airborne(humanoid)
+		local opts = Adapter.aimOptions(button, root, side, Adapter.airborne(humanoid))
 		local shotVelocity = Aim.velocity(kind, snapshot.ball.p, aimDir, opts)
 		assert(typeof(shotVelocity) == "Vector3", "Aim.velocity did not return a Vector3")
-		if button == 2 then
-			ridCount += 1
-			Act:FireServer("slap", {
-				aim = aimDir, power = opts.power or 1, airborne = opts.airborne,
-				soft = opts.soft or false, ballPos = snapshot.ball.p,
-				rootPos = root.Position, rootVel = root.AssemblyLinearVelocity,
-				t = snapshot.t, seq = BallView.seq(), rid = ridCount,
-			})
-		else
-			Adapter.set(humanoid, aimDir, root)
-		end
+		ridCount += 1
+		local character = LOCAL_PLAYER.Character
+		local stateName = character and character:GetAttribute("State") or "Default"
+		local payload = {
+			aim = aimDir, power = opts.power, airborne = opts.airborne, soft = opts.soft,
+			ballPos = snapshot.ball.p, rootPos = root.Position, rootVel = root.AssemblyLinearVelocity,
+			t = snapshot.t, seq = BallView.seq(), lying = stateName == "Diving" or stateName == "FallOver",
+			dig = localDigArmed, early = 0, late = false, move = optionalCall(BallView, "move"),
+			rid = ridCount, o = root.Position, b = snapshot.ball.p, at = snapshot.t, d = aimDir,
+		}
+		if ActFast and type(ActFast.FireServer) == "function" then ActFast:FireServer(kind, payload) end
+		Act:FireServer(kind, payload)
+		lastHitByPlayer[LOCAL_PLAYER] = snapshot.t
+		if button == 2 then lastSlapByPlayer[LOCAL_PLAYER] = snapshot.t end
+		localDigArmed = false
 	end
 end
 
