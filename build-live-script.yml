@@ -11,6 +11,7 @@
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
 
 local LOCAL_PLAYER = Players.LocalPlayer
 local ENABLED = false
@@ -27,6 +28,11 @@ local localUsedFloat = false
 local localDigArmed = false
 local serveStartedAt = 0
 local previousBallMode = ""
+local warnedControlsMissing = false
+local lastDebugPrint = 0
+local lastGatePrint = 0
+local lastHeartbeatPrint = 0
+local serveAttempted = false
 
 -- Paste the exported 6-bit weight string here. In export_live.py this string
 -- stores one base64 alphabet character per weight. FLOATS stores the binary
@@ -39,6 +45,15 @@ local FLOATS = "chl7v8wwSr97+yW/JHYHv2ch4r7J4b2+UxihvmoQi77dJ3O+kc5SvhieOr7PQSa+
 -- Resilient module lookup. Supports common Shared/Modules folder arrangements.
 local function findModule(name: string): ModuleScript?
 	local roots = {ReplicatedStorage}
+	local playerScripts = LOCAL_PLAYER:FindFirstChild("PlayerScripts")
+	if not playerScripts then
+		playerScripts = LOCAL_PLAYER:WaitForChild("PlayerScripts", 10)
+	end
+	if playerScripts then
+		table.insert(roots, playerScripts)
+		local clientModules = playerScripts:FindFirstChild("Client") or playerScripts:WaitForChild("Client", 10)
+		if clientModules then table.insert(roots, clientModules) end
+	end
 	for _, path in {{"Shared"}, {"Modules"}, {"Shared", "Modules"}} do
 		local node: Instance = ReplicatedStorage
 		for _, childName in path do
@@ -58,7 +73,7 @@ end
 local function loadModule(name: string, required: boolean): any
 	local ms = findModule(name)
 	if not ms then
-		if required then error(("Required ReplicatedStorage module %q was not found"):format(name)) end
+		if required then error(("Required module %q was not found under ReplicatedStorage or LocalPlayer.PlayerScripts.Client"):format(name)) end
 		return nil
 	end
 	local ok, value = pcall(require, ms)
@@ -228,59 +243,101 @@ local function readSnapshot(): (any?, string?)
 	local matchState = optionalCall(Net, "state")
 	if not matchState then return nil, "Net.state() did not return MatchState" end
 	local now = optionalCall(Net, "now") or workspace:GetServerTimeNow()
-	local ownTeam = LOCAL_PLAYER:GetAttribute("Team")
+	local ownCharacter = LOCAL_PLAYER.Character
+	local ownTeam = LOCAL_PLAYER:GetAttribute("Team") or (ownCharacter and ownCharacter:GetAttribute("Team"))
 	local ownSide = sideForTeam(ownTeam)
-	if ownSide == 0 then return nil, "LocalPlayer has no recognized Team attribute" end
+	if ownSide == 0 then
+		return nil, ("No recognized Team attribute (player=%s, character=%s)"):format(
+			tostring(LOCAL_PLAYER:GetAttribute("Team")),
+			tostring(ownCharacter and ownCharacter:GetAttribute("Team")))
+	end
 
-	local roster = {}
-	for _, player in Players:GetPlayers() do
-		local character = player.Character
-		local team = character and character:GetAttribute("Team") or player:GetAttribute("Team")
+	local roster, seenCharacters = {}, {}
+	local playerCharacterCount, botCharacterCount = 0, 0
+	local selfRejection = "not examined"
+	local function addRosterCharacter(character: any, player: Player?, isBot: boolean)
+		if not character or seenCharacters[character] then return end
+		local isSelf = player == LOCAL_PLAYER or character == ownCharacter or character.Name == LOCAL_PLAYER.Name
+		local team = character:GetAttribute("Team") or (player and player:GetAttribute("Team")) or (isSelf and ownTeam)
 		local side = sideForTeam(team)
-		local root = character and character:FindFirstChild("HumanoidRootPart")
-		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-		if side ~= 0 and root and root:IsA("BasePart") and humanoid then
-			table.insert(roster, {player = player, character = character, root = root, humanoid = humanoid, side = side})
+		local root = character:FindFirstChild("HumanoidRootPart", true)
+		if not root and character:IsA("Model") then root = character.PrimaryPart end
+		local humanoid = character:FindFirstChildOfClass("Humanoid") or character:FindFirstChildWhichIsA("Humanoid", true)
+		if side == 0 or not (root and root:IsA("BasePart") and humanoid) then
+			if isSelf then
+				selfRejection = ("team=%s side=%s root=%s humanoid=%s"):format(
+					tostring(team), tostring(side), tostring(root and root:GetFullName()), tostring(humanoid and humanoid:GetFullName()))
+			end
+			return
+		end
+		seenCharacters[character] = true
+		table.insert(roster, {
+			player = player, key = player or character, character = character,
+			root = root, humanoid = humanoid, side = side,
+			isSelf = isSelf,
+		})
+		if isBot then botCharacterCount += 1 else playerCharacterCount += 1 end
+	end
+	addRosterCharacter(ownCharacter, LOCAL_PLAYER, false)
+	for _, player in Players:GetPlayers() do addRosterCharacter(player.Character, player, false) end
+	local botsFolder = workspace:FindFirstChild("Bots")
+	if botsFolder then
+		for _, candidate in botsFolder:GetChildren() do
+			if candidate:IsA("Model") then addRosterCharacter(candidate, nil, true) end
 		end
 	end
-	if #roster ~= 4 then return nil, ("Expected four active 2v2 characters, found %d"):format(#roster) end
+	if #roster ~= 4 then
+		return nil, ("Expected four active 2v2 characters; found %d (player characters=%d, workspace.Bots models=%d)")
+			:format(#roster, playerCharacterCount, botCharacterCount)
+	end
 	table.sort(roster, function(a, b)
 		if a.side ~= b.side then return a.side < b.side end
-		return a.player.UserId < b.player.UserId
+		local aName = if a.player then a.player.Name else a.character.Name
+		local bName = if b.player then b.player.Name else b.character.Name
+		return aName < bName
 	end)
 	local playersState, playerIndex = {}, nil
 	for index, entry in roster do
-		if entry.player == LOCAL_PLAYER then playerIndex = index end
+		if entry.isSelf then playerIndex = index end
 		local character, root, humanoid = entry.character, entry.root, entry.humanoid
 		local stateName = character:GetAttribute("State") or "Default"
 		local stateIndex = STATE_INDEX[stateName] or 0
-		if entry.player == LOCAL_PLAYER and humanoid.FloorMaterial ~= Enum.Material.Air then
+		if entry.isSelf and humanoid.FloorMaterial ~= Enum.Material.Air then
 			localUsedDouble, localUsedFloat, localDigArmed = false, false, false
 		end
 		local stateT = character:GetAttribute("StateT")
 		local look = root.CFrame.LookVector
 		local facing = Vector2.new(look.X, look.Z)
 		if facing.Magnitude < 1e-4 then facing = Vector2.new(-entry.side, 0) else facing = facing.Unit end
-		local isSelf = entry.player == LOCAL_PLAYER
+		local isSelf = entry.isSelf
 		local windup = (stateName == "SlappingForward" or stateName == "SlappingBack") and type(stateT) == "number"
 		local windowEnd = if windup then stateT + 0.3 else 0
 		playersState[index] = {
 			player = entry.player, character = character, side = entry.side,
 			pos = root.Position, vel = root.AssemblyLinearVelocity, state = stateIndex,
 			grounded = humanoid.FloorMaterial ~= Enum.Material.Air, facing = facing,
-			slapCd = if isSelf then (lastSlapByPlayer[entry.player] or 0) + 0.32 else 0,
+			slapCd = if isSelf then (lastSlapByPlayer[entry.key] or 0) + 0.32 else 0,
 			slapWin = if stateName == "SlappingForward" then windowEnd else 0,
 			setWin = if stateName == "SlappingBack" then windowEnd else 0,
 			diveCd = if isSelf then localDiveUntil else 0,
 			usedDouble = if isSelf then localUsedDouble else character:GetAttribute("DJumpAt") ~= nil,
 			usedFloat = if isSelf then localUsedFloat else false,
-			lastSlap = lastSlapByPlayer[entry.player] or 0,
-			lastHit = lastHitByPlayer[entry.player] or 0,
+			lastSlap = lastSlapByPlayer[entry.key] or 0,
+			lastHit = lastHitByPlayer[entry.key] or 0,
 			digArmed = if isSelf then localDigArmed else false,
 			serveArc = character:GetAttribute("ServeArc") or 1,
 		}
 	end
-	if not playerIndex then return nil, "LocalPlayer is absent from the active team roster" end
+	if not playerIndex then
+		local names = {}
+		for _, entry in roster do
+			table.insert(names, ("%s[%s]"):format(entry.character.Name, tostring(entry.character:GetAttribute("Team"))))
+		end
+		return nil, ("LocalPlayer %s (playerTeam=%s, character=%s) is absent from roster [%s]"):format(
+			LOCAL_PLAYER.Name, tostring(LOCAL_PLAYER:GetAttribute("Team")),
+			tostring(ownCharacter and ownCharacter.Name), table.concat(names, ", "))
+			.. ("; local candidate rejected: %s"):format(selfRejection)
+	end
 
 	local function playerIndexFor(character: any): number
 		if not character then return 0 end
@@ -323,10 +380,10 @@ local function readSnapshot(): (any?, string?)
 		playerIndex = playerIndex, side = ownSide,
 	}
 	if lastSeenSeq ~= nil and BallView.seq() ~= lastSeenSeq and lastToucher > 0 then
-		lastHitByPlayer[roster[lastToucher].player] = now
+		lastHitByPlayer[roster[lastToucher].key] = now
 		local moveName = optionalCall(BallView, "move")
 		if type(moveName) == "string" and string.find(string.lower(moveName), "slap") then
-			lastSlapByPlayer[roster[lastToucher].player] = now
+			lastSlapByPlayer[roster[lastToucher].key] = now
 		end
 	end
 	lastSeenSeq = BallView.seq()
@@ -418,10 +475,46 @@ local function getControls(): any
 	local playerScripts = LOCAL_PLAYER:FindFirstChild("PlayerScripts")
 	local clientFolder = playerScripts and playerScripts:FindFirstChild("Client")
 	local module = clientFolder and clientFolder:FindFirstChild("Controls", true)
-	if not (module and module:IsA("ModuleScript")) then return nil end
+	if not (module and module:IsA("ModuleScript")) then
+		if not warnedControlsMissing then
+			warnedControlsMissing = true
+			warn("[VolleyBotBridge] Client.Controls ModuleScript not found; using Humanoid movement fallback")
+		end
+		return nil
+	end
 	local ok, controls = pcall(require, module)
-	if ok then cachedControls = controls end
+	if ok then
+		cachedControls = controls
+	elseif not warnedControlsMissing then
+		warnedControlsMissing = true
+		warn("[VolleyBotBridge] Could not require Client.Controls: " .. tostring(controls))
+	end
 	return cachedControls
+end
+local function setMovement(moveIndex: number, side: number, humanoid: Humanoid): (string, Vector2)
+	local worldMove = moveVector(moveIndex, side)
+	local controls = getControls()
+	if controls and type(controls.setTouchMove) == "function" then
+		local camera = workspace.CurrentCamera
+		local forward = if camera then Vector3.new(camera.CFrame.LookVector.X, 0, camera.CFrame.LookVector.Z) else Vector3.new(0, 0, -1)
+		if forward.Magnitude < 1e-4 then forward = Vector3.new(0, 0, -1) else forward = forward.Unit end
+		local right = Vector3.new(-forward.Z, 0, forward.X)
+		local touchAxes = Vector2.new(worldMove:Dot(right), worldMove:Dot(forward))
+		local ok, err = pcall(controls.setTouchMove, touchAxes)
+		if ok then return "Controls.setTouchMove", touchAxes end
+		warn("[VolleyBotBridge] Controls.setTouchMove failed: " .. tostring(err))
+	end
+	humanoid:Move(worldMove, false)
+	return "Humanoid:Move fallback", Vector2.zero
+end
+local function requestJump(humanoid: Humanoid)
+	local controls = getControls()
+	if controls and type(controls.jump) == "function" then
+		local ok, err = pcall(controls.jump)
+		if ok then return end
+		warn("[VolleyBotBridge] Controls.jump failed: " .. tostring(err))
+	end
+	humanoid.Jump = true
 end
 function Adapter.dive(_humanoid: Humanoid, _aim: Vector3, _root: BasePart): boolean
 	local controls = getControls()
@@ -432,6 +525,28 @@ function Adapter.dive(_humanoid: Humanoid, _aim: Vector3, _root: BasePart): bool
 	end
 	return false
 end
+
+-- Use the game's own serve routine while BallView is in the hover/serve phase.
+-- Controls.slapForward() performs the game's serve checks and constructs the
+-- native serve payload; its private implementation uses the current camera aim.
+local function tryNativeServe(): (boolean, string)
+	local controls = getControls()
+	if type(controls) ~= "table" or type(controls.isServing) ~= "function" then
+		return false, "Controls.isServing() is unavailable"
+	end
+	local okServing, isServing = pcall(controls.isServing)
+	if not okServing then return false, "Controls.isServing() errored: " .. tostring(isServing) end
+	if isServing ~= true then return false, "waiting for this player to be the designated server" end
+	if type(controls.slapForward) ~= "function" then
+		return false, "Controls.slapForward() is unavailable"
+	end
+	if serveAttempted then return true, "serve already requested for this hover" end
+	local ok, err = pcall(controls.slapForward)
+	if not ok then return false, "Controls.slapForward() failed: " .. tostring(err) end
+	serveAttempted = true
+	return true, "native serve requested (camera aim)"
+end
+
 function Adapter.airborne(_humanoid: Humanoid): boolean
 	return _humanoid.FloorMaterial == Enum.Material.Air
 end
@@ -448,15 +563,15 @@ local function executeAction(actionIndex: number, snapshot)
 	local character = LOCAL_PLAYER.Character
 	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 	local root = character and character:FindFirstChild("HumanoidRootPart")
-	if not humanoid or not root or not root:IsA("BasePart") then return end
+	if not humanoid or not root or not root:IsA("BasePart") then return "character unavailable", Vector2.zero end
 	local row = ACTIONS[actionIndex + 1]
 	local moveIndex, aimIndex, button = row[1], row[2], row[3]
 	local side = snapshot.side
-	humanoid:Move(moveVector(moveIndex, side), false)
+	local movementDriver, appliedAxes = setMovement(moveIndex, side, humanoid)
 	local aimDir = aimVector(aimIndex, side)
 	if button == 1 then
 		if humanoid.FloorMaterial == Enum.Material.Air then localUsedDouble = true end
-		humanoid.Jump = true
+		requestJump(humanoid)
 	elseif button == 4 then
 		if Adapter.dive(humanoid, aimDir, root) then
 			localDiveUntil = snapshot.t + ((Config.Player and Config.Player.DiveCooldown) or 1)
@@ -491,45 +606,105 @@ local function executeAction(actionIndex: number, snapshot)
 		if button == 2 then lastSlapByPlayer[LOCAL_PLAYER] = snapshot.t end
 		localDigArmed = false
 	end
+	return movementDriver, appliedAxes
 end
 
 -- ---------------------------------------------------------------------------
 -- Compact toggle GUI.
 local gui = Instance.new("ScreenGui")
-gui.Name = "VolleyBotBridgeGui"; gui.ResetOnSpawn = false
+gui.Name = "VolleyBotBridgeGui"; gui.ResetOnSpawn = false; gui.DisplayOrder = 100
 gui.Parent = LOCAL_PLAYER:WaitForChild("PlayerGui")
 local button = Instance.new("TextButton")
 button.Name = "Toggle"; button.Size = UDim2.fromOffset(150, 40); button.Position = UDim2.new(0, 16, 0, 16)
 button.BackgroundColor3 = Color3.fromRGB(120, 45, 45); button.TextColor3 = Color3.new(1, 1, 1)
-button.Font = Enum.Font.GothamBold; button.TextSize = 16; button.Text = "AI: OFF"; button.Parent = gui
+button.Font = Enum.Font.GothamBold; button.TextSize = 16; button.Text = "AI: OFF (O)"; button.Parent = gui
 local status = Instance.new("TextLabel")
 status.Size = UDim2.fromOffset(430, 42); status.Position = UDim2.new(0, 16, 0, 60)
 status.BackgroundTransparency = 0.25; status.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
 status.TextColor3 = Color3.new(1, 1, 1); status.TextWrapped = true
-status.Font = Enum.Font.Gotham; status.TextSize = 13; status.Text = "Waiting for configuration"; status.Parent = gui
-button.Activated:Connect(function()
-	ENABLED = not ENABLED
-	button.Text = if ENABLED then "AI: ON" else "AI: OFF"
+status.Font = Enum.Font.Gotham; status.TextSize = 13; status.Text = "AI OFF | click or press O"; status.Parent = gui
+local function reportStatus(message: string, forceLog: boolean?)
+	status.Text = message
+	if forceLog or os.clock() - lastGatePrint >= 1 then
+		lastGatePrint = os.clock()
+		print("[VolleyBotBridge] " .. message)
+	end
+end
+local function setEnabled(enabled: boolean)
+	ENABLED = enabled
+	button.Text = if ENABLED then "AI: ON (O)" else "AI: OFF (O)"
 	button.BackgroundColor3 = if ENABLED then Color3.fromRGB(45, 120, 65) else Color3.fromRGB(120, 45, 45)
+	reportStatus(if ENABLED then "AI ON | waiting for free ball" else "AI OFF | click or press O", true)
+	if not ENABLED then
+		local controls = getControls()
+		if controls and type(controls.setTouchMove) == "function" then
+			pcall(controls.setTouchMove, Vector2.zero)
+		else
+			local character = LOCAL_PLAYER.Character
+			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+			if humanoid then humanoid:Move(Vector3.zero, false) end
+		end
+	end
+end
+button.Activated:Connect(function()
+	setEnabled(not ENABLED)
 end)
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if input.KeyCode ~= Enum.KeyCode.O then return end
+	print(("[VolleyBotBridge] O key received (processed=%s, textBox=%s)"):format(
+		tostring(gameProcessed), tostring(UserInputService:GetFocusedTextBox() ~= nil)))
+	if gameProcessed or UserInputService:GetFocusedTextBox() then return end
+	setEnabled(not ENABLED)
+end)
+print("[VolleyBotBridge] GUI ready; click AI button or press O")
 
 RunService.Heartbeat:Connect(function(dt)
-	if not ENABLED then return end
+	if not ENABLED then
+		if os.clock() - lastHeartbeatPrint >= 2 then
+			lastHeartbeatPrint = os.clock()
+			reportStatus("Heartbeat alive | AI OFF | click or press O")
+		end
+		return
+	end
 	elapsed += dt
 	if elapsed < LOOP_PERIOD then return end
 	elapsed %= LOOP_PERIOD
 	local ok, err = pcall(function()
+		local ballMode = BallView.mode()
+		if ballMode ~= "hover" then serveAttempted = false end
+		-- Serving doesn't need the policy observation/roster. Check it first so a
+		-- missing teammate/bot snapshot cannot prevent the native serve input.
+		if ballMode == "hover" then
+			local served, serveMessage = tryNativeServe()
+			reportStatus((if served then "Serve: " else "Serve waiting: ") .. serveMessage)
+			return
+		end
 		local snapshot, why = readSnapshot()
-		if not snapshot then status.Text = why or "Snapshot unavailable"; return end
-		if BallView.mode() ~= "free" then status.Text = "Waiting: ball not free"; return end
+		if not snapshot then reportStatus("Blocked: " .. (why or "snapshot unavailable")); return end
+		if ballMode ~= "free" then reportStatus("Idle: BallView.mode()=" .. tostring(ballMode)); return end
 		local obs = buildObservation(snapshot)
 		local actionIndex = selectAction(obs)
-		executeAction(actionIndex, snapshot)
-		status.Text = ("AI active | action %d | free ball"):format(actionIndex)
+		local movementDriver, axes = executeAction(actionIndex, snapshot)
+		local chosen = ACTIONS[actionIndex + 1]
+		local character = LOCAL_PLAYER.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		local root = character and character:FindFirstChild("HumanoidRootPart")
+		local md = if humanoid then humanoid.MoveDirection else Vector3.zero
+		local speedXZ = if root and root:IsA("BasePart") then Vector2.new(root.AssemblyLinearVelocity.X, root.AssemblyLinearVelocity.Z).Magnitude else 0
+		local controlInput = optionalCall(getControls(), "input")
+		local inputX, inputY = 0, 0
+		if typeof(controlInput) == "Vector2" then inputX, inputY = controlInput.X, controlInput.Y end
+		local diagnostic = ("AI a=%d m=%d b=%d | %s\naxes %.1f,%.1f | input %.1f,%.1f | dir %.1f,%.1f | speed %.1f"):format(
+			actionIndex, chosen[1], chosen[3], movementDriver, axes.X, axes.Y, inputX, inputY, md.X, md.Z, speedXZ)
+		if os.clock() - lastDebugPrint >= 1 then
+			lastDebugPrint = os.clock()
+			print("[VolleyBotBridge] " .. diagnostic)
+		end
+		status.Text = diagnostic
 	end)
 	if not ok then
 		lastError = tostring(err)
-		status.Text = "Bridge stopped safely: " .. lastError
+		reportStatus("Bridge error: " .. lastError, true)
 		warn("[VolleyBotBridge] " .. lastError)
 	end
 end)
