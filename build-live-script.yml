@@ -84,11 +84,40 @@ local function loadModule(name: string, required: boolean): any
 	return value
 end
 
-local Config = loadModule("Config", true)
-local BallSim = loadModule("BallSim", true)
-local Aim = loadModule("Aim", true)
-local Net = loadModule("Net", true)
-local BallView = loadModule("BallView", true)
+local Config = loadModule("Config", false)
+local BallSim = loadModule("BallSim", false)
+local Aim = loadModule("Aim", false)
+local Net = loadModule("Net", false)
+local BallView = loadModule("BallView", false)
+
+local missingModules = {}
+for _, item in {{"Config", Config}, {"BallSim", BallSim}, {"Aim", Aim}, {"Net", Net}, {"BallView", BallView}} do
+	if item[2] == nil then table.insert(missingModules, item[1]) end
+end
+if #missingModules > 0 then
+	local reason = "Bridge stopped: missing/unavailable module(s): " .. table.concat(missingModules, ", ")
+	warn("[VolleyBotBridge] " .. reason .. ". Holding Humanoid movement at zero.")
+	local failGui = Instance.new("ScreenGui")
+	failGui.Name = "VolleyBotBridgeGui"; failGui.ResetOnSpawn = false; failGui.DisplayOrder = 100
+	failGui.Parent = LOCAL_PLAYER:WaitForChild("PlayerGui")
+	local failLabel = Instance.new("TextLabel")
+	failLabel.Size = UDim2.fromOffset(420, 48); failLabel.Position = UDim2.new(0, 16, 0, 16)
+	failLabel.BackgroundColor3 = Color3.fromRGB(110, 35, 35); failLabel.BackgroundTransparency = 0.1
+	failLabel.TextColor3 = Color3.new(1, 1, 1); failLabel.TextWrapped = true
+	failLabel.Font = Enum.Font.GothamBold; failLabel.TextSize = 14
+	failLabel.Text = reason .. " | character held still"; failLabel.Parent = failGui
+	local function holdCharacterStill()
+		local character = LOCAL_PLAYER.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		if humanoid then
+			humanoid:Move(Vector3.zero, false)
+			humanoid.Jump = false
+		end
+	end
+	RunService.Heartbeat:Connect(holdCharacterStill)
+	holdCharacterStill()
+	return
+end
 
 assert(type(Config) == "table", "Config must return a table")
 assert(type(BallSim) == "table" or type(BallSim) == "function", "BallSim must return a module/factory")
@@ -286,9 +315,14 @@ local function readSnapshot(): (any?, string?)
 			if candidate:IsA("Model") then addRosterCharacter(candidate, nil, true) end
 		end
 	end
-	if #roster ~= 4 then
-		return nil, ("Expected four active 2v2 characters; found %d (player characters=%d, workspace.Bots models=%d)")
-			:format(#roster, playerCharacterCount, botCharacterCount)
+	local ownTeamCount, otherTeamCount = 0, 0
+	for _, entry in roster do
+		if entry.side == ownSide then ownTeamCount += 1 else otherTeamCount += 1 end
+	end
+	if (ownTeamCount ~= 1 and ownTeamCount ~= 2 and ownTeamCount ~= 3)
+		or otherTeamCount ~= ownTeamCount then
+		return nil, ("Expected a balanced 1v1, 2v2, or 3v3 roster; found %dv%d (%d player characters, %d workspace.Bots models)")
+			:format(ownTeamCount, otherTeamCount, playerCharacterCount, botCharacterCount)
 	end
 	table.sort(roster, function(a, b)
 		if a.side ~= b.side then return a.side < b.side end
@@ -376,7 +410,7 @@ local function readSnapshot(): (any?, string?)
 		lockHolder = lockHolder, bonusR = bonusR,
 		serveT = if serving then math.max(0, now - serveStartedAt) else 0,
 		combo = {homeCombo, awayCombo}, possN = rallyHits,
-		ball = {p = bp, v = bv}, players = playersState,
+		ball = {p = bp, v = bv}, players = playersState, rosterSize = #roster,
 		playerIndex = playerIndex, side = ownSide,
 	}
 	if lastSeenSeq ~= nil and BallView.seq() ~= lastSeenSeq and lastToucher > 0 then
@@ -439,8 +473,30 @@ local function buildObservation(s): {number}
 		playerFeatures(q); push(q.facing.X * F); push(q.facing.Y * F)
 		push(bool01(now < q.slapWin)); push(bool01(now < q.setWin))
 	end
-	for _, index in mates do otherFeatures(s.players[index]) end
-	for _, index in opponents do otherFeatures(s.players[index]) end
+	-- The exported policy has fixed 2v2-shaped slots (one teammate, two
+	-- opponents). For 3v3, retain the nearest players in those slots; for 1v1,
+	-- zero-fill the missing teammate/opponent slots. This preserves 110 inputs.
+	local function nearestFirst(indices)
+		table.sort(indices, function(a, b)
+			local da = (s.players[a].pos - me.pos).Magnitude
+			local db = (s.players[b].pos - me.pos).Magnitude
+			if da == db then return a < b end
+			return da < db
+		end)
+	end
+	if #mates > 1 then nearestFirst(mates) end
+	if #opponents > 2 then nearestFirst(opponents) end
+	local function emptyOtherFeatures()
+		for _ = 1, 18 do push(0) end
+	end
+	for slot = 1, 1 do
+		local index = mates[slot]
+		if index then otherFeatures(s.players[index]) else emptyOtherFeatures() end
+	end
+	for slot = 1, 2 do
+		local index = opponents[slot]
+		if index then otherFeatures(s.players[index]) else emptyOtherFeatures() end
+	end
 	local serving = s.phase == "serving"
 	local sv = bool01(serving)
 	local function includes(list, value) for _, v in list do if v == value then return true end end return false end
@@ -490,6 +546,18 @@ local function getControls(): any
 		warn("[VolleyBotBridge] Could not require Client.Controls: " .. tostring(controls))
 	end
 	return cachedControls
+end
+local function stopCharacterMovement()
+	local controls = getControls()
+	if controls and type(controls.setTouchMove) == "function" then
+		pcall(controls.setTouchMove, Vector2.zero)
+	end
+	local character = LOCAL_PLAYER.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if humanoid then
+		humanoid:Move(Vector3.zero, false)
+		humanoid.Jump = false
+	end
 end
 local function setMovement(moveIndex: number, side: number, humanoid: Humanoid): (string, Vector2)
 	local worldMove = moveVector(moveIndex, side)
@@ -666,11 +734,26 @@ RunService.Heartbeat:Connect(function(dt)
 		end
 		return
 	end
+	-- Dead means the point is over. Clear native and Humanoid movement every
+	-- Heartbeat so the previous policy input cannot carry the character onward.
+	local modeOk, currentMode = pcall(BallView.mode)
+	if modeOk and currentMode == "dead" then
+		serveAttempted = false
+		stopCharacterMovement()
+		reportStatus("Idle: ball dead | holding still")
+		return
+	end
 	elapsed += dt
 	if elapsed < LOOP_PERIOD then return end
 	elapsed %= LOOP_PERIOD
 	local ok, err = pcall(function()
 		local ballMode = BallView.mode()
+		if ballMode == "dead" then
+			serveAttempted = false
+			stopCharacterMovement()
+			reportStatus("Idle: ball dead | holding still")
+			return
+		end
 		if ballMode ~= "hover" then serveAttempted = false end
 		-- Serving doesn't need the policy observation/roster. Check it first so a
 		-- missing teammate/bot snapshot cannot prevent the native serve input.
@@ -694,8 +777,8 @@ RunService.Heartbeat:Connect(function(dt)
 		local controlInput = optionalCall(getControls(), "input")
 		local inputX, inputY = 0, 0
 		if typeof(controlInput) == "Vector2" then inputX, inputY = controlInput.X, controlInput.Y end
-		local diagnostic = ("AI a=%d m=%d b=%d | %s\naxes %.1f,%.1f | input %.1f,%.1f | dir %.1f,%.1f | speed %.1f"):format(
-			actionIndex, chosen[1], chosen[3], movementDriver, axes.X, axes.Y, inputX, inputY, md.X, md.Z, speedXZ)
+		local diagnostic = ("AI a=%d m=%d b=%d | %s | roster=%d\naxes %.1f,%.1f | input %.1f,%.1f | dir %.1f,%.1f | speed %.1f"):format(
+			actionIndex, chosen[1], chosen[3], movementDriver, snapshot.rosterSize, axes.X, axes.Y, inputX, inputY, md.X, md.Z, speedXZ)
 		if os.clock() - lastDebugPrint >= 1 then
 			lastDebugPrint = os.clock()
 			print("[VolleyBotBridge] " .. diagnostic)
